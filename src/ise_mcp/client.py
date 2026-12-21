@@ -57,8 +57,13 @@ POST_DB_HINT = (
     "a rerun is safe."
 )
 # Methods safe to replay on a transient DB 500: reads and ISE's full-object idempotent writes. POST
-# (create) is excluded so a retry can't make a duplicate.
+# (create) is excluded so a retry can't make a duplicate; the exception is ISE's pre-create resource
+# search failing with SQLException (#196), which happens before any insert.
 RETRYABLE_DB_METHODS = frozenset({"GET", "PUT", "DELETE"})
+# ISE 3.5's first create right after a delete can answer HTTP 400 with this pre-create search failure
+# ("Failed to search the Resources" + SQLException). Only that combination is retried once on POST.
+ISE_PRESEARCH_FAILURE = re.compile(r"Failed to search the Resources", re.I)
+ISE_SQL_EXCEPTION = re.compile(r"SQLException", re.I)
 
 
 def _db_backoff(attempt: int) -> float:
@@ -76,33 +81,61 @@ def is_db_transient(e: UpstreamError) -> bool:
     )
 
 
+def is_pre_create_search_failure(e: UpstreamError) -> bool:
+    """ISE's pre-create resource search failed with SQLException: HTTP 400 carrying both
+    'Failed to search the Resources' and SQLException. The insert never ran, so one retry is safe."""
+    text = str(e)
+    return (
+        e.status_code == 400
+        and bool(ISE_PRESEARCH_FAILURE.search(text))
+        and bool(ISE_SQL_EXCEPTION.search(text))
+    )
+
+
 class IseApiClient(ApiClient):
     """An ApiClient that also retries ISE's transient policy-API 500 (Hibernate/JDBC/SQL, or 3.5's
     generic 'Bad Request. Please see logs') on reads and idempotent writes, with backoff. A POST is
-    never replayed; its error says a rerun is safe when ISE's DB wording shows nothing was created.
-    Everything else is the core client's behaviour."""
+    not replayed, except one retry when ISE's pre-create resource search fails with SQLException
+    (#196); its other DB-worded errors say a rerun is safe when nothing was created. Everything else
+    is the core client's behaviour."""
 
     db_retries: int = 3
 
     async def request(self, method: str, path: str, **kw: Any) -> Any:
-        retryable = method.upper() in RETRYABLE_DB_METHODS
-        attempts = self.db_retries if retryable else 1
-        for attempt in range(1, attempts + 1):
+        upper = method.upper()
+        retryable = upper in RETRYABLE_DB_METHODS
+        post_retry_available = upper == "POST"
+        attempt = 0
+        while True:
+            attempt += 1
             try:
                 return await super().request(method, path, **kw)
             except UpstreamError as e:
-                if not retryable and ISE_DB_TRANSIENT.search(str(e)) and POST_DB_HINT not in str(e):
-                    e.args = (f"{e}{POST_DB_HINT}", *e.args[1:])
-                    raise
-                if attempt < attempts and is_db_transient(e):
+                transient = is_db_transient(e)
+                if retryable and transient and attempt < self.db_retries:
                     log.warning(
-                        "ISE transient DB error on %s %s; retry %d/%d", method, path, attempt, attempts - 1
+                        "ISE transient DB error on %s %s; retry %d/%d",
+                        method,
+                        path,
+                        attempt,
+                        self.db_retries - 1,
                     )
                     metrics.record_retry(self.product, "ise_db")
                     await asyncio.sleep(_db_backoff(attempt))
                     continue
+                if post_retry_available and transient and is_pre_create_search_failure(e):
+                    post_retry_available = False
+                    log.warning("ISE pre-create resource search failed on %s %s; retry 1/1", method, path)
+                    metrics.record_retry(self.product, "ise_db")
+                    await asyncio.sleep(_db_backoff(1))
+                    continue
+                if (
+                    not retryable
+                    and ISE_DB_TRANSIENT.search(str(e))
+                    and POST_DB_HINT not in str(e)
+                ):
+                    e.args = (f"{e}{POST_DB_HINT}", *e.args[1:])
                 raise
-        raise AssertionError("unreachable")  # pragma: no cover
 
 
 def ers_error_detail(body: Any) -> str | None:
