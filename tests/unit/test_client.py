@@ -464,14 +464,85 @@ async def test_sqlexception_retried_on_get(mock: respx.MockRouter, no_backoff: N
     assert route.call_count == 2
 
 
-async def test_post_sqlexception_not_retried_says_rerun_safe(
+async def test_post_sqlexception_without_presearch_not_retried_says_rerun_safe(
     mock: respx.MockRouter, no_backoff: None
 ) -> None:
     route = mock.post("/api/v1/policy/network-access/time-condition")
-    route.respond(400, json={"message": "SQLException: Failed to search the Resources under the given E"})
+    route.respond(400, json={"message": "SQLException: could not prepare statement"})
     app = IseApp(make_settings())
     try:
         with pytest.raises(ValidationFailed, match="nothing was created or changed, a rerun is safe"):
+            await app.openapi.post("/api/v1/policy/network-access/time-condition", {"name": "mcp-t"})
+    finally:
+        await app.aclose()
+    assert route.call_count == 1
+
+
+PRESEARCH_400 = {
+    "message": (
+        "Failed to handle API resource request: java.lang.Exception: "
+        "com.cisco.cpm.ise.NSFEntityRetrievalException: failed: java.sql.SQLException: "
+        "Failed to search the Resources under the given EntityFQNNAC Group:NAC; "
+        "nested exception is: java.sql.SQLException: Connection is closed."
+    )
+}
+
+
+async def test_presearch_400_post_retried_once(mock: respx.MockRouter, no_backoff: None) -> None:
+    from ise_mcp._core import metrics
+
+    was_enabled = metrics.enabled()
+    metrics.enable()
+    before = _retries()
+    route = mock.post("/api/v1/policy/network-access/time-condition")
+    route.side_effect = [
+        httpx.Response(400, json=PRESEARCH_400),
+        httpx.Response(201, json={"response": {"id": "c1", "name": "mcp-t"}}),
+    ]
+    app = IseApp(make_settings())
+    try:
+        out = await app.openapi.post("/api/v1/policy/network-access/time-condition", {"name": "mcp-t"})
+    finally:
+        await app.aclose()
+        if not was_enabled:
+            metrics.disable()
+    assert route.call_count == 2
+    assert out == {"response": {"id": "c1", "name": "mcp-t"}}
+    assert _retries() == before + 1
+
+
+async def test_presearch_400_post_retried_only_once(mock: respx.MockRouter, no_backoff: None) -> None:
+    route = mock.post("/api/v1/policy/network-access/time-condition")
+    route.respond(400, json=PRESEARCH_400)
+    app = IseApp(make_settings())
+    try:
+        with pytest.raises(ValidationFailed, match="nothing was created or changed, a rerun is safe"):
+            await app.openapi.post("/api/v1/policy/network-access/time-condition", {"name": "mcp-t"})
+    finally:
+        await app.aclose()
+    assert route.call_count == 2
+
+
+async def test_other_400_post_not_retried(mock: respx.MockRouter, no_backoff: None) -> None:
+    route = mock.post("/api/v1/policy/network-access/time-condition")
+    route.respond(400, json={"message": "Resource already exists: mcp-t"})
+    app = IseApp(make_settings())
+    try:
+        with pytest.raises(ValidationFailed):
+            await app.openapi.post("/api/v1/policy/network-access/time-condition", {"name": "mcp-t"})
+    finally:
+        await app.aclose()
+    assert route.call_count == 1
+
+
+async def test_presearch_400_without_sqlexception_not_retried(
+    mock: respx.MockRouter, no_backoff: None
+) -> None:
+    route = mock.post("/api/v1/policy/network-access/time-condition")
+    route.respond(400, json={"message": "Failed to search the Resources under the given E"})
+    app = IseApp(make_settings())
+    try:
+        with pytest.raises(ValidationFailed):
             await app.openapi.post("/api/v1/policy/network-access/time-condition", {"name": "mcp-t"})
     finally:
         await app.aclose()
